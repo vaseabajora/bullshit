@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import socket
 import sqlite3
 import sys
@@ -27,6 +28,7 @@ BREAK_MINUTES = 15
 BREAK_LEN = timedelta(minutes=BREAK_MINUTES)
 DOING = re.compile(r'^[a-z0-9-]{1,16}$')
 MAX_PRESENCE = 200
+MAX_BET = 20  # cigarettes per person and pot: one pack
 MAX_POSTS_PER_MIN = 20  # per client IP; summon sends one poke per crew member
 FIRST_CREW = ('victor', 'dan')  # who the crew starts with; grisha is left out on purpose
 MAX_CREW = 50  # the page lists the oldest users, so names added later by a spammer can't push the crew out
@@ -47,6 +49,8 @@ db.execute('''CREATE TABLE IF NOT EXISTS events (
 db.execute('''CREATE TABLE IF NOT EXISTS users (
     name       TEXT PRIMARY KEY,
     created_at REAL NOT NULL)''')
+# the pot of the next break: what each person has in it, and when it is drawn
+db.execute('CREATE TABLE IF NOT EXISTS bets (name TEXT PRIMARY KEY, cigs INTEGER NOT NULL, draw_at REAL NOT NULL)')
 if not db.execute('SELECT 1 FROM users LIMIT 1').fetchone():
     # first run with a users table: the first crew, then everyone who already used the page (before the prune below)
     db.executemany('INSERT INTO users (name, created_at) VALUES (?, ?)', [(name, time.time()) for name in FIRST_CREW])
@@ -75,6 +79,39 @@ def rsvp_since(now):
     return max(e for e in ends if e <= now).timestamp()
 
 
+def next_start(now):
+    days = (now.date(), now.date() + timedelta(days=1))
+    starts = [datetime.combine(day, clock.fromisoformat(b)) for day in days for b in BREAKS]
+    return min(s for s in starts if s > now).timestamp()
+
+
+def bet(who, cigs):
+    """Sets what who has in the pot; 0 takes it back."""
+    draw()  # a pot whose break has started goes first, so a late bet can't join it
+    before = db.execute('SELECT cigs FROM bets WHERE name = ?', (who,)).fetchone()
+    if cigs == (before[0] if before else 0):
+        return
+    with db:
+        if cigs:
+            db.execute('INSERT OR REPLACE INTO bets (name, cigs, draw_at) VALUES (?, ?, ?)', (who, cigs, next_start(datetime.now())))
+        else:
+            db.execute('DELETE FROM bets WHERE name = ?', (who,))
+    add_event(who, 'bet', str(cigs))
+
+
+def draw(early=False):
+    """Draws the pot once its break has started; every poll checks. One cigarette is one ticket, so a chance to win is a
+    share of the pot. The event's who is the winner and its value what everyone had in."""
+    bets = db.execute('SELECT name, cigs, draw_at FROM bets ORDER BY rowid').fetchall()
+    if not bets or not (early or any(at <= time.time() for _, _, at in bets)):
+        return
+    tickets = [name for name, cigs, _ in bets for _ in range(cigs)]
+    winner = secrets.choice(tickets)
+    with db:
+        db.execute('DELETE FROM bets')
+    add_event(winner, 'draw', json.dumps({name: cigs for name, cigs, _ in bets}))
+
+
 def check_in(query):
     """Records who polled, whether they are typing, which command they run and whether their tab is hidden."""
     who = query.get('who', '').lower()
@@ -99,6 +136,7 @@ def is_rate_limited(ip):
 
 
 def snapshot():
+    draw()
     rows = db.execute('SELECT id, who, kind, value, at FROM events ORDER BY id DESC LIMIT 50').fetchall()
     since = rsvp_since(datetime.now())
     rsvp = dict(db.execute("SELECT who, value FROM events WHERE kind = 'rsvp' AND at >= ? ORDER BY id", (since,)))
@@ -107,7 +145,8 @@ def snapshot():
     seen = {who: {'ago': int(now - p['seen']), 'typing': p['typing'], 'away': p['away'], 'doing': p['doing']}
             for who, p in presence.items()}
     return {'breaks': BREAKS, 'break_minutes': BREAK_MINUTES, 'people': people, 'rsvp': rsvp, 'presence': seen,
-            'events': [dict(zip(COLS, r)) for r in reversed(rows)]}
+            'events': [dict(zip(COLS, r)) for r in reversed(rows)],
+            'pot': {'draw_at': next_start(datetime.now()), 'bets': dict(db.execute('SELECT name, cigs FROM bets ORDER BY rowid'))}}
 
 
 def apply(path, data):
@@ -132,6 +171,16 @@ def apply(path, data):
         if not NAME.match(to):
             return 400, {'error': 'bad name'}
         add_event(who, 'poke', to)
+    elif path == '/api/bet':
+        cigs = data.get('cigs')
+        if type(cigs) is not int or not 0 <= cigs <= MAX_BET:
+            return 400, {'error': 'bad bet'}
+        bet(who, cigs)
+    elif path == '/api/draw':
+        names = [name for (name,) in db.execute('SELECT name FROM bets')]
+        if who not in names or len(names) < 2:
+            return 409, {'error': 'pot not ready'}
+        draw(early=True)
     else:
         return 404, {'error': 'not found'}
     return 200, snapshot()

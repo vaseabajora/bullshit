@@ -11,6 +11,8 @@ break ends, the list starts fresh.
 - **RSVP**: `yes` / `no` (with a few escalating jokes for `no`), `schedule`, `time`, `status`
 - **Live crew**: chat (`say`, `chat`), `poke`, `summon`, and presence that shows who is typing, away or running which
   command, pushed over WebSockets (with polling as a fallback)
+- **The pot**: `bet <0-20>` puts cigarettes on the next break, one cigarette is one ticket, and one winner takes them all
+  when the break starts (or sooner, with `draw`)
 - **Logins**: `login <name>` with a 4-digit PIN, `link` for a one-time code to log in on another device, and a session
   cookie that lasts up to 400 days
 - **Admins**: `mute <name> <1|5|15>` and `remove <name>`, for the names in `ADMINS`
@@ -25,11 +27,11 @@ Type `help` on the page for the full list. Some commands are hidden on purpose.
 | Path | What it is |
 | --- | --- |
 | `index.html` | The whole page: styles, the terminal, the core commands and the client for the API |
-| `cmds/*.js` | Command packs loaded after the page: `games`, `devops`, `fx`, `weather`, `news` |
+| `cmds/*.js` | Command packs loaded after the page: `games`, `devops`, `fx`, `weather`, `pot`, `news` |
 | `i18n/strings.csv` | Every string the page shows, one column per language |
 | `i18n/sync-csv.mjs` | Checks the strings file against the code and refreshes its `file` and `line` columns |
 | `worker/index.js` | The API on Cloudflare Workers: one Durable Object (`Smoke`) with SQLite storage |
-| `worker/*.test.mjs` | Tests for logins, admin actions and live updates |
+| `worker/*.test.mjs` | Tests for logins, admin actions, live updates and the pot |
 | `serve.py` | A small local server with the same core API, stored in `smoke.db` |
 | `wrangler.jsonc` | Cloudflare Workers configuration |
 | `.assetsignore` | Keeps everything but the page, the command packs and the strings out of the deployed assets |
@@ -71,6 +73,7 @@ These are the same checks CI runs on every pull request. The worker tests need *
 node --check worker/index.js
 node worker/login.test.mjs
 node worker/live.test.mjs
+node worker/pot.test.mjs
 python3 -m py_compile serve.py
 node i18n/sync-csv.mjs
 npx -y wrangler@4.31.0 deploy --dry-run --outdir dist

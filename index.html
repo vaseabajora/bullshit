@@ -128,6 +128,7 @@
       <button type="button" data-cmd="no">no</button>
       <button type="button" data-cmd="swarm">swarm</button>
       <button type="button" data-cmd="say 11:00?" id="sayChip">say 11:00?</button>
+      <button type="button" data-cmd="bet">bet</button>
       <button type="button" data-cmd="schedule">schedule</button>
       <button type="button" data-cmd="summon">summon</button>
       <button type="button" data-cmd="help">help</button>
@@ -240,7 +241,7 @@
     L10n.apply();
 
     // people: the crew from the server's users table; this default only lasts until the first snapshot (or for good offline)
-    const state = { me: stored('sb-me'), going: false, online: false, rsvp: {}, presence: {}, events: [], people: ['victor', 'dan'] };
+    const state = { me: stored('sb-me'), going: false, online: false, rsvp: {}, presence: {}, events: [], people: ['victor', 'dan'], pot: { draw_at: 0, bets: {} } };
     const psHtml = () => `${esc(state.me || tr('common.guest'))}@office <b>~/smoke-break</b> ❯`;
     const promptLine = () => `<span class="ps">${psHtml()}</span> `;
 
@@ -411,7 +412,7 @@
     let lastId = 0;
     const API_KEY = new URLSearchParams(location.hash.slice(1)).get('k') || '';  // only checked when serve.py runs with SMOKE_KEY
     // refusals that get a friendly line instead of a segfault
-    const NUDGES = { muted: 'mute.nudge', 'no such user': 'admin.no-user', 'is an admin': 'admin.immune' };
+    const NUDGES = { muted: 'mute.nudge', 'no such user': 'admin.no-user', 'is an admin': 'admin.immune', 'bad bet': 'bet.bad', 'pot not ready': 'draw.not-ready' };
     // what a muted person reads: a random reason (a new one for every message they try to send) and the time left
     const MUTE_REASONS = L10n.list('mute.reason');
     const muteVars = seconds => ({ reason: pick(MUTE_REASONS), left: `${Math.floor(seconds / 60)}:${pad(seconds % 60)}` });
@@ -445,7 +446,45 @@
         print(`${time} ${e.kind === 'mute' ? '🤫' : '👋'} ${esc(eventText(e))} <span class="o">${you}</span>`);
         if (mine) shake();
         if (mine && e.kind === 'remove') setMe('');  // the server has already logged this name out
-      }
+      } else if (e.kind === 'bet') print(`${time} 🎲 ${e.value === '0' ? tr('event.bet-back', { who }) : tr('event.bet', { who, n: span('y', e.value) })}`);
+      else if (e.kind === 'draw') printDraw(e);
+    }
+
+    // ---------- the pot: cigarettes bet on the next break (`bet`); the server draws the winner, cmds/pot.js animates it ----------
+    const BET_COLORS = ['o', 'c', 'g', 'm', 'y', 'b', 'r'];
+    // everyone in the pot, with the colour they have in the list and on the belt
+    function stakesOf(bets) {
+      const total = Object.values(bets).reduce((sum, n) => sum + n, 0);
+      return Object.entries(bets).map(([name, n], i) => ({ name, n, cls: BET_COLORS[i % BET_COLORS.length], share: n / total }));
+    }
+    const percent = share => `${Math.round(share * 100)}%`;
+    const you = name => name === state.me ? ` <span class="d">${tr('common.you-paren')}</span>` : '';
+    function potLines(bets) {
+      const stakes = stakesOf(bets), width = Math.max(...stakes.map(x => x.name.length)), BAR = 10;
+      const total = stakes.reduce((sum, x) => sum + x.n, 0);
+      return [`<span class="m">── ${tr('pot.title', { n: total })} ──</span>`, ...stakes.map(x => {
+        const full = Math.max(1, Math.round(x.share * BAR));
+        return `${span(x.cls, `${esc(x.name.padEnd(width))} ${'█'.repeat(full)}`)}${span('d', '░'.repeat(BAR - full))} ${percent(x.share).padStart(4)} · ${x.n} 🚬${you(x.name)}`;
+      })];
+    }
+
+    function printDraw(e) {
+      const stakes = stakesOf(JSON.parse(e.value)), winner = stakes.find(x => x.name === e.who);
+      const total = stakes.reduce((sum, x) => sum + x.n, 0), who = span(winner.cls, esc(winner.name));
+      const time = `<span class="d">${timeOf(e)}</span>`;
+      if (stakes.length === 1) { print(`${time} 🎲 ${tr('draw.alone', { who, n: total })}`); return; }
+      const result = () => {
+        print(`${time} 🏆 ${tr('draw.won', { who, n: span('y', total), chance: percent(winner.share) })}${you(winner.name)}`);
+        print(span('d', tr('draw.hand-over')));
+        const losers = stakes.filter(x => x !== winner), width = Math.max(...losers.map(x => x.name.length));
+        for (const x of losers) print(`  ${span(x.cls, esc(x.name.padEnd(width)))} ── ${String(x.n).padStart(2)} 🚬 ──▶ ${who}${x.name === state.me ? ` ${tr('draw.pay-up')}` : ''}`);
+        boost = 20;
+        if (winner.name === state.me) shake();
+      };
+      // only a draw that just happened is worth a show; after a reload or a night's sleep the result is enough
+      if (!SB.spinPot || Date.now() / 1000 - e.at > 60) { result(); return; }
+      potLines(JSON.parse(e.value)).forEach(l => print(l));
+      SB.spinPot(stakes, winner, result);
     }
 
     // ---------- browser notifications: only while the tab is in the background, and only after `notify` ----------
@@ -459,6 +498,11 @@
       } catch { }  // Android Chrome only allows notifications from a service worker
     }
     function notifyEvent(e) {
+      if (e.kind === 'draw') {
+        const bets = JSON.parse(e.value);
+        if (Object.hasOwn(bets, state.me) && Object.keys(bets).length > 1) notify(`🎲 ${eventText(e)}`, tr('notify.draw-body'), 'draw');
+        return;
+      }
       if (e.who === state.me) return;
       if (e.kind === 'poke' && e.value === state.me) notify(tr('notify.poked', { who: e.who }), `${nextBreak().label}?`, 'poke');
       else if (e.kind === 'say') notify(`💬 ${e.who}`, e.value, 'chat');
@@ -472,6 +516,11 @@
       if (e.kind === 'poke') return tr('event.poked', { who: e.who, target: e.value === state.me ? tr('common.you') : e.value });
       if (e.kind === 'mute') { const [target, min] = e.value.split(' '); return tr('event.muted', { who: e.who, target, min }); }
       if (e.kind === 'remove') return tr('event.removed', { who: e.who, target: e.value });
+      if (e.kind === 'bet') return e.value === '0' ? tr('event.bet-back', { who: e.who }) : tr('event.bet', { who: e.who, n: e.value });
+      if (e.kind === 'draw') {
+        const bets = JSON.parse(e.value);  // who won stays a secret until they look at the page
+        return Object.keys(bets).length > 1 ? tr('event.draw') : tr('draw.alone', { who: e.who, n: bets[e.who] });
+      }
       return tr(e.value === 'yes' ? 'event.going' : 'event.said-no', { who: e.who });
     }
     function updateTabTitle() {
@@ -487,13 +536,14 @@
       state.presence = s.presence || {};
       presenceAt = Date.now();
       state.events = s.events || [];
+      if (s.pot) state.pot = s.pot;
       for (const e of state.events) {
         if (e.id <= lastId) continue;
         lastId = e.id;
         if (quiet) continue;
         printEvent(e);
         notifyEvent(e);
-        if (document.hidden && e.who !== state.me) { missed++; latest = eventText(e); }
+        if (document.hidden && (e.who !== state.me || e.kind === 'draw')) { missed++; latest = eventText(e); }
       }
       updateTabTitle();
       if (state.me) setGoing(state.rsvp[state.me] === 'yes');
@@ -921,6 +971,21 @@
       if (!await ensureMe()) return [];
       applyState(await api('/api/poke', { who: state.me, to: args }));
     }, { group: G, prefix: true, usage: 'poke <name>', help: tr('help.poke') });
+    add('bet', async args => {
+      if (!state.online) return offline;
+      if (args) {
+        if (!await ensureMe()) return [];
+        applyState(await api('/api/bet', { who: state.me, cigs: Number(args) }));  // the server knows the limits
+      }
+      const { bets, draw_at } = state.pot, time = timeOf({ at: draw_at }), cmd = span('c', 'bet &lt;n&gt;');
+      if (!Object.keys(bets).length) return [span('d', tr('pot.empty', { cmd, time }))];
+      return [...potLines(bets), span('d', tr('pot.hint', { time, cmd: span('c', 'draw') }))];
+    }, { group: G, prefix: true, usage: 'bet [0-20]', help: tr('help.bet') });
+    add('draw', async () => {
+      if (!state.online) return offline;
+      if (!await ensureMe()) return [];
+      applyState(await api('/api/draw', { who: state.me }));
+    }, { group: G, help: tr('help.draw') });
     add('summon', async () => {
       // ponytail: one step and one poke per crew member; fine for an office crew, slow past ~10 people
       const crew = state.people;
@@ -1004,6 +1069,7 @@
     const MAX_LINES = 500, MAX_HIST = 200;
     function saveSession() {
       if (!ready) return;  // never overwrite a session with a half-played intro
+      SB.endSpin?.();  // nor save a half-played draw: this prints its result
       const html = [...out.children].slice(-MAX_LINES).map(l => l.outerHTML).join('');
       try { localStorage.setItem('sb-session', JSON.stringify({ html, hist: hist.slice(-MAX_HIST), lastId })); } catch { }
     }
@@ -1110,7 +1176,7 @@
   (async () => {
     await L10n.load('i18n/strings.csv');
     startApp();
-    for (const src of ['cmds/games.js', 'cmds/devops.js', 'cmds/fx.js', 'cmds/weather.js', 'cmds/news.js'])
+    for (const src of ['cmds/games.js', 'cmds/devops.js', 'cmds/fx.js', 'cmds/weather.js', 'cmds/pot.js', 'cmds/news.js'])
       await loadScript(src).catch(err => console.error('smoke-break:', err.message));  // a missing pack leaves the others working
     SB.boot();
   })();

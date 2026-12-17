@@ -13,6 +13,7 @@ const FIRST_CREW = ['victor', 'dan'];
 // who may mute and remove others. Only a name that already has a PIN belongs here: whoever claims it is the admin
 const ADMINS = ['alex'];
 const MUTE_MINUTES = [1, 5, 15];
+const MAX_BET = 20;  // cigarettes per person and pot: one pack
 const KEEP_SECONDS = 7 * 24 * 3600;
 const COOKIE = 'sb_session';
 const SESSION_SECONDS = 400 * 24 * 3600;  // browsers cap cookies at 400 days; every page load renews it
@@ -42,6 +43,15 @@ function randomToken() {
 
 function randomCode() {
   return [...crypto.getRandomValues(new Uint8Array(6))].map(b => LINK_ALPHABET[b % LINK_ALPHABET.length]).join('');
+}
+
+// a fair whole number from 0 to n - 1: numbers past the last full multiple of n would favour the low ones, so they are redrawn
+function randomBelow(n) {
+  const limit = 2 ** 32 - 2 ** 32 % n;
+  for (;;) {
+    const [x] = crypto.getRandomValues(new Uint32Array(1));
+    if (x < limit) return x % n;
+  }
 }
 
 async function sha256(text) {
@@ -86,7 +96,7 @@ export class Smoke extends DurableObject {
     this.recentPosts = new Map();  // ip -> POST times in the last minute
     // Every poll needs the same chat, crew and RSVPs, so they are read once and kept until something is written
     // (the free plan allows 5M rows read a day; uncached, a poll reads about 100). Lost when the object sleeps, which is fine.
-    this.cached = null;            // { since, events, rsvp, people }
+    this.cached = null;            // { since, events, rsvp, people, bets }
     this.sessions = new Map();     // token hash -> { name ('' when unknown), seen }; cleared on login and logout
     this.sql = ctx.storage.sql;
     this.sql.exec(`CREATE TABLE IF NOT EXISTS events (
@@ -102,6 +112,8 @@ export class Smoke extends DurableObject {
     // one short-lived code per name lets another device of the same person log in
     this.sql.exec('CREATE TABLE IF NOT EXISTS link_codes (name TEXT PRIMARY KEY, code TEXT NOT NULL, expires REAL NOT NULL, tries INTEGER NOT NULL)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS mutes (name TEXT PRIMARY KEY, until REAL NOT NULL)');
+    // the pot of the next break: what each person has in it, and when it is drawn
+    this.sql.exec('CREATE TABLE IF NOT EXISTS bets (name TEXT PRIMARY KEY, cigs INTEGER NOT NULL, draw_at REAL NOT NULL)');
     if (!this.sql.exec('SELECT 1 FROM users LIMIT 1').toArray().length)
       for (const name of FIRST_CREW) this.sql.exec('INSERT INTO users (name, created_at) VALUES (?, ?)', name, Date.now() / 1000);
     this.sql.exec('DELETE FROM events WHERE at < ?', Date.now() / 1000 - KEEP_SECONDS);
@@ -169,19 +181,52 @@ export class Smoke extends DurableObject {
     this.cached = null;
   }
 
-  // An answer counts for the next break, so only answers after the previous break ended are current.
-  rsvpSince(nowMs) {
+  // when the last break ended and when the next one starts, in seconds
+  breakTimes(nowMs) {
     const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
       timeZone: this.tz, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric',
     }).formatToParts(nowMs).map(x => [x.type, +x.value]));
     const wallNow = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
     const offset = Math.round((wallNow - nowMs) / 60000) * 60000;  // tz offset at "now"
-    const ends = [];
-    for (const back of [0, 1]) for (const b of BREAKS) {
+    const starts = [];
+    for (const day of [-1, 0, 1]) for (const b of BREAKS) {
       const [h, m] = b.split(':').map(Number);
-      ends.push(Date.UTC(p.year, p.month - 1, p.day - back, h, m + BREAK_MINUTES) - offset);
+      starts.push(Date.UTC(p.year, p.month - 1, p.day + day, h, m) - offset);
     }
-    return Math.max(...ends.filter(e => e <= nowMs)) / 1000;
+    const ends = starts.map(s => s + BREAK_MINUTES * 60000);
+    return { ended: Math.max(...ends.filter(e => e <= nowMs)) / 1000, next: Math.min(...starts.filter(s => s > nowMs)) / 1000 };
+  }
+
+  // ---------- the pot: everyone bets cigarettes until the next break starts, then one of them gets all of it ----------
+  // sets what `who` has in the pot; 0 takes it back
+  bet(who, cigs) {
+    this.draw();  // a pot whose break has started goes first, so a late bet can't join it
+    const before = this.sql.exec('SELECT cigs FROM bets WHERE name = ?', who).toArray()[0]?.cigs ?? 0;
+    if (cigs === before) return;
+    const { next } = this.breakTimes(Date.now());
+    if (cigs) this.sql.exec('INSERT OR REPLACE INTO bets (name, cigs, draw_at) VALUES (?, ?, ?)', who, cigs, next);
+    else this.sql.exec('DELETE FROM bets WHERE name = ?', who);
+    this.host.storage.setAlarm(next * 1000);
+    this.addEvent(who, 'bet', String(cigs));
+  }
+
+  // Every cigarette is one ticket, so a chance to win is exactly a share of the pot. The event's `who` is the winner and
+  // its value what everyone had in. Someone alone in the pot wins their own cigarettes back.
+  draw(early = false) {
+    const bets = this.sql.exec('SELECT name, cigs, draw_at FROM bets ORDER BY rowid').toArray();
+    if (!bets.length || !(early || bets.some(b => b.draw_at <= Date.now() / 1000))) return;
+    let ticket = randomBelow(bets.reduce((sum, b) => sum + b.cigs, 0));
+    const winner = bets.find(b => (ticket -= b.cigs) < 0).name;
+    this.sql.exec('DELETE FROM bets');
+    this.addEvent(winner, 'draw', JSON.stringify(Object.fromEntries(bets.map(b => [b.name, b.cigs]))));
+  }
+
+  // the runtime wakes the object for this when the break starts
+  async alarm() {
+    this.draw();
+    const left = this.sql.exec('SELECT MIN(draw_at) AS at FROM bets').toArray()[0].at;
+    if (left) await this.host.storage.setAlarm(left * 1000);  // woken too early, or for a pot that was drawn already
+    this.broadcast();
   }
 
   // presence comes from the session, so nobody can show up as someone else
@@ -208,16 +253,18 @@ export class Smoke extends DurableObject {
   }
 
   snapshot() {
-    const since = this.rsvpSince(Date.now());  // changes when a break ends, which also starts a fresh RSVP list
+    // An answer counts for the next break, so only answers after the previous break ended are current.
+    const { ended: since, next } = this.breakTimes(Date.now());
     if (!this.cached || this.cached.since !== since) {
       const events = this.sql.exec('SELECT id, who, kind, value, at FROM events ORDER BY id DESC LIMIT 50').toArray().reverse();
       const rsvp = {};
       for (const r of this.sql.exec("SELECT who, value FROM events WHERE kind = 'rsvp' AND at >= ? ORDER BY id", since))
         rsvp[r.who] = r.value;
       const people = this.sql.exec('SELECT name FROM users ORDER BY rowid LIMIT ?', MAX_CREW).toArray().map(r => r.name);
-      this.cached = { since, events, rsvp, people };
+      const bets = Object.fromEntries(this.sql.exec('SELECT name, cigs FROM bets ORDER BY rowid').toArray().map(b => [b.name, b.cigs]));
+      this.cached = { since, events, rsvp, people, bets };
     }
-    const { events, rsvp, people } = this.cached;
+    const { events, rsvp, people, bets } = this.cached;
     const now = Date.now() / 1000, presence = {};
     for (const [who, at] of this.lastSeen) presence[who] = { ago: Math.floor(now - at), left: true, typing: false, away: false, doing: '' };  // their last page closed
     for (const [who, p] of this.presence) presence[who] = { ago: Math.floor(now - p.seen), typing: p.typing, away: p.away, doing: p.doing };
@@ -232,7 +279,7 @@ export class Smoke extends DurableObject {
       l.doing ||= a.doing;
     }
     Object.assign(presence, live);
-    return { breaks: BREAKS, break_minutes: BREAK_MINUTES, people, rsvp, presence, events };
+    return { breaks: BREAKS, break_minutes: BREAK_MINUTES, people, rsvp, presence, events, pot: { draw_at: next, bets } };
   }
 
   sessionName(tokenHash) {
@@ -315,7 +362,7 @@ export class Smoke extends DurableObject {
       return null;
     }
     // the chat keeps what they said, and a mute outlives the removal, so coming back doesn't end it
-    for (const table of ['users', 'pins', 'sessions', 'link_codes', 'seen']) this.sql.exec(`DELETE FROM ${table} WHERE name = ?`, to);
+    for (const table of ['users', 'pins', 'sessions', 'link_codes', 'seen', 'bets']) this.sql.exec(`DELETE FROM ${table} WHERE name = ?`, to);
     this.sql.exec("DELETE FROM events WHERE who = ? AND kind = 'rsvp'", to);
     this.sessions.clear();
     this.lastSeen.delete(to);
@@ -350,6 +397,13 @@ export class Smoke extends DurableObject {
       const to = String(data.to ?? '').toLowerCase();
       if (!NAME.test(to)) return json(400, { error: 'bad name' });
       this.addEvent(who, 'poke', to);
+    } else if (path === '/api/bet') {
+      if (!Number.isInteger(data.cigs) || data.cigs < 0 || data.cigs > MAX_BET) return json(400, { error: 'bad bet' });
+      this.bet(who, data.cigs);
+    } else if (path === '/api/draw') {  // before the break starts; drawing early changes nobody's chances
+      const { bets } = this.snapshot().pot;
+      if (!Object.hasOwn(bets, who) || Object.keys(bets).length < 2) return json(409, { error: 'pot not ready' });
+      this.draw(true);
     } else if (path === '/api/mute' || path === '/api/remove') {
       const error = this.moderate(path, who, data);
       if (error) return error;

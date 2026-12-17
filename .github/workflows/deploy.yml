@@ -28,6 +28,7 @@ jobs:
       - run: node --check worker/index.js
       - run: node worker/login.test.mjs
       - run: node worker/live.test.mjs
+      - run: node worker/pot.test.mjs
       - run: python3 -m py_compile serve.py
       - run: node i18n/sync-csv.mjs  # every string key the page uses is in i18n/strings.csv, and every one there is used
       - run: npx -y wrangler@4.31.0 deploy --dry-run --outdir dist
